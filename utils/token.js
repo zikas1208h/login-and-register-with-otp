@@ -1,22 +1,39 @@
 const jwt = require("jsonwebtoken");
+const { getConfig } = require("../config/env");
 
-const { JWT_SECRET = "dev_secret_change_me", JWT_EXPIRES_IN = "15m" } = process.env;
-
-// Only include non-sensitive claims in the token
+/**
+ * Build non-sensitive JWT claims for an authenticated user.
+ */
 function buildClaims(user) {
   return {
     sub: user._id?.toString?.() || String(user._id),
     username: user.username,
     email: user.email,
     role: user.role || "user",
-    emailVerified: !!user.emailVerified
-    // Never include password or OTP fields
+    emailVerified: !!user.emailVerified,
+    type: "access"
   };
 }
 
 function signAccessToken(user, options = {}) {
+  const { jwtSecret, jwtExpiresIn } = getConfig();
+  if (!jwtSecret) {
+    throw new Error("JWT_SECRET is not configured");
+  }
   const payload = buildClaims(user);
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN, ...options });
+  return jwt.sign(payload, jwtSecret, { expiresIn: jwtExpiresIn, ...options });
 }
 
-module.exports = { signAccessToken };
+function verifyAccessToken(token) {
+  const { jwtSecret } = getConfig();
+  if (!jwtSecret) {
+    throw new Error("JWT_SECRET is not configured");
+  }
+  const decoded = jwt.verify(token, jwtSecret);
+  if (!decoded || decoded.type !== "access" || !decoded.sub) {
+    throw new Error("Invalid access token claims");
+  }
+  return decoded;
+}
+
+module.exports = { buildClaims, signAccessToken, verifyAccessToken };

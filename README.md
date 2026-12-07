@@ -1,99 +1,122 @@
-# OTP Authentication Service (Node.js + MongoDB)
+# OTP Authentication Service v2.0 (Node.js + MongoDB)
 
-![Node.js](https://img.shields.io/badge/Node.js-Express-339933?style=flat-square&logo=nodedotjs&logoColor=white)
-![MongoDB](https://img.shields.io/badge/MongoDB-Mongoose-47A248?style=flat-square&logo=mongodb&logoColor=white)
-![JWT](https://img.shields.io/badge/Auth-JWT%20%2B%206--Digit%20OTP-000000?style=flat-square)
-![Nodemailer](https://img.shields.io/badge/Email-Nodemailer-0F9DCE?style=flat-square)
+[![CI](https://github.com/zikas1208h/login-and-register-with-otp/actions/workflows/ci.yml/badge.svg)](https://github.com/zikas1208h/login-and-register-with-otp/actions/workflows/ci.yml)
+![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white)
+![Express](https://img.shields.io/badge/Express-4.x-000000?style=flat-square&logo=express&logoColor=white)
+![MongoDB](https://img.shields.io/badge/MongoDB-Mongoose%208-47A248?style=flat-square&logo=mongodb&logoColor=white)
+![Auth](https://img.shields.io/badge/Auth-JWT%20%2B%20Refresh%20Rotation%20%2B%20OTP-000000?style=flat-square)
 ![License](https://img.shields.io/badge/License-ISC-2EA44F?style=flat-square)
 
-Lightweight, standalone Node.js & Express authentication API implementing email-verified registration, login, and password recovery using **6-digit time-limited OTPs**, **bcrypt hashing**, **JWT sessions**, and **MongoDB**.
+Hardened, modular Node.js & Express authentication API (**v2.0.0**) implementing email-verified registration, login, rotating refresh sessions, and password recovery with **CSPRNG 6-digit OTPs**, **HMAC-SHA256 OTP hashing**, **brute-force lockouts**, and an automated **`node:test`** suite.
 
 ---
 
-## OTP Verification Flow
+## v2.0.0 Security & Architecture Upgrades
+
+- **Cryptographic OTPs (`utils/otp.js`):** Generated via `crypto.randomInt`, stored as salted `HMAC-SHA256` hashes, and compared with `crypto.timingSafeEqual`.
+- **Brute-Force & Resend Lockouts:** Tracks failed OTP attempts (invalidating the OTP after `5` wrong tries) and enforces `60s` cooldown + `5`-resend caps across both signup and password-reset endpoints.
+- **Separated Pending & Reset State with TTL Cleanup:** Active `PendingUser` and `PasswordReset` collections with MongoDB TTL indexes keep unverified registrations isolated from verified `User` accounts.
+- **Refresh Token Rotation & Reuse Detection (`models/RefreshSession.js`):** Issues 256-bit SHA-256-hashed refresh tokens with token-family tracking — replaying a rotated token immediately revokes the entire session family. Password resets revoke all active sessions.
+- **Defense in Depth:** Strict input validation (`utils/validation.js`), NoSQL operator sanitization (`middleware/security.js`), defensive HTTP headers, endpoint-scoped rate limiters (`middleware/rateLimit.js`), pooled SMTP delivery with zero production OTP logging (`utils/mailer.js`), and centralized JSON error handling (`middleware/errorHandler.js`).
+
+---
+
+## Authentication & OTP Flows
 
 ```mermaid
 sequenceDiagram
-    participant U as User / Client
+    participant U as Client
     participant API as Express Auth API
-    participant DB as MongoDB (PendingUser / User / PasswordReset)
+    participant DB as MongoDB (PendingUser / User / RefreshSession)
     participant SMTP as Nodemailer SMTP
 
     U->>API: POST /api/auth/signup
-    API->>DB: Store PendingUser + hashed password & 6-digit OTP (10m expiry)
-    API->>SMTP: Send 6-digit verification OTP email
+    API->>DB: Save PendingUser (bcrypt password + salted HMAC OTP, 10m TTL)
+    API->>SMTP: Send 6-digit verification OTP
     U->>API: POST /api/auth/verify-signup (email + OTP)
-    API->>DB: Validate OTP, promote to User, remove PendingUser
-    API-->>U: Account verified
-    U->>API: POST /api/auth/login
-    API->>DB: Verify bcrypt password
-    API-->>U: Signed JWT Access Token
+    API->>DB: Verify OTP (max 5 attempts), promote to User, create RefreshSession
+    API-->>U: Access JWT + Rotating Refresh Token
+    U->>API: POST /api/auth/refresh
+    API->>DB: Rotate RefreshSession (revoke entire family on token reuse)
+    API-->>U: Fresh Access JWT + New Refresh Token
 ```
-
----
-
-## Security Features
-
-- **6-Digit Expiring OTPs:** 10-minute expiration window for signup verification and password reset codes.
-- **Resend Rate Controls:** Enforces resend caps (max `5` resends, `60s` cooldown interval) to prevent email spam and brute-force abuse.
-- **Bcrypt Hashing:** Passwords and OTP values are hashed via `bcryptjs` before storage.
-- **Separated Pending State:** Unverified registrations live in `PendingUser` until OTP confirmation promotes them into `User`.
-- **Startup SMTP Health Check:** Verifies SMTP transporter readiness on boot (`verifyMailTransporter`) plus a dedicated `npm run smtp:test` utility.
 
 ---
 
 ## API Endpoints
 
-| Method | Endpoint | Description |
-| :---: | :--- | :--- |
-| `GET` | `/` | Health/status check |
-| `POST` | `/api/auth/signup` | Create pending account and email 6-digit verification OTP |
-| `POST` | `/api/auth/verify-signup` | Verify signup OTP and activate user account |
-| `POST` | `/api/auth/resend-signup-otp` | Resend signup OTP (subject to cooldown & resend limits) |
-| `POST` | `/api/auth/login` | Authenticate user and issue JWT token |
-| `POST` | `/api/auth/forgot-password` | Initiate password reset and email 6-digit reset OTP |
-| `POST` | `/api/auth/verify-reset-otp` | Validate password reset OTP |
-| `POST` | `/api/auth/resend-reset-otp` | Resend password reset OTP |
-| `POST` | `/api/auth/reset-password` | Complete password update after OTP verification |
+| Method | Endpoint | Auth | Description |
+| :---: | :--- | :---: | :--- |
+| `GET` | `/` | Public | Service status & version (`2.0.0`) |
+| `GET` | `/health` | Public | Live MongoDB connectivity probe (`200` / `503`) |
+| `POST` | `/api/auth/signup` | Public | Validate input, store `PendingUser`, email 6-digit OTP |
+| `POST` | `/api/auth/verify-signup` | Public | Verify signup OTP, promote to `User`, issue access & refresh tokens |
+| `POST` | `/api/auth/resend-signup-otp` | Public | Resend signup OTP (60s cooldown, max 5 resends) |
+| `POST` | `/api/auth/login` | Public | Authenticate by username or email and issue session tokens |
+| `POST` | `/api/auth/refresh` | Public | Rotate refresh token with family reuse detection |
+| `POST` | `/api/auth/logout` | Optional Bearer | Revoke one refresh token or all user sessions (`all: true`) |
+| `GET` | `/api/auth/me` | Bearer JWT | Return authenticated user profile |
+| `POST` | `/api/auth/forgot-password` | Public | Issue password-reset OTP (`PasswordReset` TTL record) |
+| `POST` | `/api/auth/verify-reset-otp` | Public | Validate password-reset OTP (max 5 attempts) |
+| `POST` | `/api/auth/resend-reset-otp` | Public | Resend password-reset OTP (60s cooldown, max 5 resends) |
+| `POST` | `/api/auth/reset-password` | Public | Update password, clear reset record, revoke all active sessions |
 
 ---
 
 ## Project Structure
 
 ```text
+├── config/
+│   └── env.js                      # Centralized env parsing & boot validation
 ├── controllers/
-│   ├── authController.js           # Signup, OTP verification, resend & login logic
-│   └── passwordResetController.js  # Forgot password & OTP reset workflow
+│   ├── authController.js           # Signup, OTP verification, login, refresh, logout, me
+│   └── passwordResetController.js  # Forgot password, OTP verification & reset
 ├── middleware/
-│   └── authMiddleware.js           # JWT verification guard
+│   ├── authMiddleware.js           # Bearer JWT verification guard
+│   ├── errorHandler.js             # 404 & JSON/Mongo/validation error handlers
+│   ├── rateLimit.js                # In-memory window rate limiter with headers
+│   └── security.js                 # Security headers & recursive NoSQL sanitization
 ├── models/
-│   ├── User.js
-│   ├── PendingUser.js
-│   └── PasswordReset.js
+│   ├── User.js                     # Verified user schema
+│   ├── PendingUser.js              # Unverified signup + TTL index
+│   ├── PasswordReset.js            # Password reset OTP + TTL index
+│   └── RefreshSession.js           # Rotating refresh sessions + family reuse tracking
 ├── routes/
-│   └── auth.js                     # /api/auth route definitions
+│   └── auth.js                     # /api/auth router with scoped rate limiters
+├── tests/
+│   ├── authFlow.test.js            # Full HTTP auth, security & rotation tests
+│   ├── otp.test.js                 # CSPRNG & HMAC-SHA256 OTP unit tests
+│   ├── security.test.js            # Sanitizer, headers, rate limiter & JWT tests
+│   └── validation.test.js          # Input normalization & password policy tests
 ├── utils/
-│   ├── mailer.js                   # Nodemailer SMTP transporter & verification
-│   └── token.js                    # JWT signing & verification helpers
-├── server.js                       # Express entrypoint & MongoDB connection
-├── test-smtp.js                    # Standalone SMTP connectivity test
+│   ├── mailer.js                   # Pooled Nodemailer transporter & TLS config
+│   ├── otp.js                      # CSPRNG OTPs, HMAC hashing & opaque tokens
+│   ├── token.js                    # JWT access token signing & verification
+│   └── validation.js               # Strict input validators
+├── app.js                          # Express app factory
+├── server.js                       # Boot & graceful shutdown entrypoint
+├── test-smtp.js                    # Standalone SMTP verification script
 └── .env.example
 ```
 
 ---
 
-## Local Setup
+## Local Setup & Testing
 
 ```bash
 git clone https://github.com/zikas1208h/login-and-register-with-otp.git
 cd login-and-register-with-otp
-npm install
+npm ci
 cp .env.example .env
-# Configure MongoDB URI, JWT secret, and SMTP credentials in .env
+# Configure MONGO_URI, JWT_SECRET (32+ chars in production), and SMTP credentials
 
+npm test            # Run unit & integration test suite (node --test)
 npm run smtp:test   # Verify SMTP configuration
-npm start           # Start server (default port 5000)
+npm run dev         # Start development server with watch mode
+npm start           # Start production server
 ```
+
+*Requires Node.js `>= 20.0.0`.*
 
 ---
 

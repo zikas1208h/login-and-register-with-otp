@@ -1,266 +1,468 @@
+const crypto = require("node:crypto");
 const bcrypt = require("bcryptjs");
 const User = require("../models/User");
-const { sendOtp } = require("../utils/mailer");
-const { signAccessToken } = require("../utils/token");
+const PendingUser = require("../models/PendingUser");
+const RefreshSession = require("../models/RefreshSession");
+const mailer = require("../utils/mailer");
+const tokenUtils = require("../utils/token");
+const otpUtils = require("../utils/otp");
+const { getConfig } = require("../config/env");
+const { extractBearerToken } = require("../middleware/authMiddleware");
+const {
+  isNonEmptyString,
+  normalizeEmail,
+  isValidEmail,
+  normalizeUsername,
+  validatePassword,
+  isValidOtp
+} = require("../utils/validation");
 
-const { NODE_ENV, DISABLE_EMAIL, DEBUG_SIGNUP } = process.env;
+// Precomputed valid bcrypt hash used to equalize timing when a user is not found.
+const DUMMY_BCRYPT_HASH = "$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
 
-// ----- Settings for signup OTP flow -----
-const SIGNUP_OTP_LENGTH = 6;
-const SIGNUP_OTP_EXP_MINUTES = 10;
-const SIGNUP_RESEND_LIMIT = 5;
-const SIGNUP_RESEND_INTERVAL_SECONDS = 60;
-
-// ----- Helpers -----
-function dbg(...args) {
-  if (DEBUG_SIGNUP === "1") console.log("[AUTH DEBUG]", ...args);
+function formatPublicUser(user) {
+  return {
+    id: user._id?.toString?.() || String(user._id),
+    email: user.email,
+    username: user.username,
+    role: user.role || "user"
+  };
 }
 
-function generateOtp() {
-  const min = Math.pow(10, SIGNUP_OTP_LENGTH - 1);
-  const max = Math.pow(10, SIGNUP_OTP_LENGTH) - 1;
-  return Math.floor(min + Math.random() * (max - min + 1)).toString();
+function getCooldownRemainingSeconds(lastResendAt, intervalSeconds) {
+  if (!lastResendAt) return 0;
+  const elapsedMs = Date.now() - new Date(lastResendAt).getTime();
+  const requiredMs = intervalSeconds * 1000;
+  if (elapsedMs >= requiredMs) return 0;
+  return Math.ceil((requiredMs - elapsedMs) / 1000);
 }
 
-function normalizeEmail(e) {
-  return String(e || "").toLowerCase().trim();
+async function createRefreshSessionRecord(RefreshSessionModel, user, req, cfg) {
+  const rawRefreshToken = otpUtils.generateOpaqueToken();
+  const tokenHash = otpUtils.hashOpaqueToken(rawRefreshToken);
+  const familyId = crypto.randomUUID();
+  const expiresAt = new Date(Date.now() + cfg.refreshExpiresDays * 24 * 60 * 60 * 1000);
+
+  await RefreshSessionModel.create({
+    userId: user._id,
+    tokenHash,
+    familyId,
+    userAgent: String(req.headers["user-agent"] || "").slice(0, 256),
+    ip: String(req.ip || req.socket?.remoteAddress || "").slice(0, 64),
+    expiresAt
+  });
+
+  return rawRefreshToken;
 }
 
-// ========== Controllers ==========
+function createAuthController(deps = {}) {
+  const UserModel = deps.User || User;
+  const PendingUserModel = deps.PendingUser || PendingUser;
+  const RefreshSessionModel = deps.RefreshSession || RefreshSession;
+  const mailService = deps.mailer || mailer;
+  const tokens = deps.tokenUtils || tokenUtils;
 
-// POST /api/auth/signup
-// Body: { email, username, password }
-async function signup(req, res) {
-  dbg("Signup body:", { ...req.body, password: req.body?.password ? "***" : undefined });
-  try {
-    const { email, username, password } = req.body || {};
-    if (!email || !username || !password) {
-      return res.status(400).json({ error: "email, username and password are required" });
-    }
+  // POST /api/auth/signup
+  async function signup(req, res, next) {
+    try {
+      const cfg = getConfig();
+      const { email, username, password } = req.body || {};
 
-    const normEmail = normalizeEmail(email);
-    const rawUsername = String(username); // use exactly what frontend sends
-
-    // Uniqueness checks
-    const [byEmail, byUsername] = await Promise.all([
-      User.findOne({ email: normEmail }),
-      User.findOne({ username: rawUsername })
-    ]);
-
-    if (byUsername && (!byEmail || String(byUsername._id) !== String(byEmail._id))) {
-      return res.status(400).json({ error: "Username already in use" });
-    }
-
-    const otp = generateOtp();
-    const otpExpires = new Date(Date.now() + SIGNUP_OTP_EXP_MINUTES * 60 * 1000);
-
-    let user;
-    if (byEmail) {
-      if (byEmail.emailVerified) {
-        return res.status(400).json({ error: "Email already in use" });
+      const normEmail = normalizeEmail(email);
+      if (!normEmail || !isValidEmail(normEmail)) {
+        return res.status(400).json({ error: "A valid email address is required" });
       }
-      byEmail.username = rawUsername;
-      byEmail.password = password; // pre-save hook hashes
-      byEmail.signupOtp = otp;
-      byEmail.signupOtpExpires = otpExpires;
-      byEmail.signupResendCount = 0;
-      byEmail.signupLastResendAt = null;
-      await byEmail.save();
-      user = byEmail;
-      dbg("Updated pending signup for:", normEmail);
-    } else {
-      user = await User.create({
-        email: normEmail,
-        username: rawUsername,
-        password, // pre-save hook hashes
-        emailVerified: false,
-        signupOtp: otp,
-        signupOtpExpires: otpExpires,
-        signupResendCount: 0,
-        signupLastResendAt: null
-      });
-      dbg("Created new pending signup for:", normEmail);
-    }
 
-    // SEND OTP
-    console.log(`[AUTH] Sending signup OTP to ${normEmail} (DISABLE_EMAIL=${DISABLE_EMAIL || "undefined"}, NODE_ENV=${NODE_ENV || "undefined"})`);
+      const normUsername = normalizeUsername(username);
+      if (!normUsername) {
+        return res.status(400).json({
+          error: "Username must be 3-30 characters using letters, numbers, '.', '_' or '-'"
+        });
+      }
+
+      const passCheck = validatePassword(password);
+      if (!passCheck.ok) {
+        return res.status(400).json({ error: passCheck.error });
+      }
+
+      const [existingEmailUser, existingUsernameUser, pendingByEmail, pendingByUsername] =
+        await Promise.all([
+          UserModel.findOne({ email: normEmail }),
+          UserModel.findOne({ username: normUsername }),
+          PendingUserModel.findOne({ email: normEmail }),
+          PendingUserModel.findOne({ username: normUsername })
+        ]);
+
+      if (existingEmailUser) {
+        return res.status(409).json({ error: "Email already in use" });
+      }
+      if (existingUsernameUser) {
+        return res.status(409).json({ error: "Username already in use" });
+      }
+      if (pendingByUsername && (!pendingByEmail || String(pendingByUsername._id) !== String(pendingByEmail._id))) {
+        return res.status(409).json({ error: "Username already in use" });
+      }
+
+      const otp = otpUtils.generateOtp(cfg.otpLength);
+      const otpHash = otpUtils.hashOtp(otp, cfg.jwtSecret);
+      const otpExpires = new Date(Date.now() + cfg.otpExpMinutes * 60 * 1000);
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const passwordHash = await bcrypt.hash(password, cfg.bcryptRounds);
+
+      if (pendingByEmail) {
+        if ((pendingByEmail.resendCount || 0) >= cfg.resendLimit) {
+          return res.status(429).json({ error: "Resend limit reached. Please try again later." });
+        }
+        const waitSeconds = getCooldownRemainingSeconds(
+          pendingByEmail.lastResendAt || pendingByEmail.createdAt,
+          cfg.resendIntervalSeconds
+        );
+        if (waitSeconds > 0) {
+          return res.status(429).json({ error: `Please wait ${waitSeconds}s before requesting another OTP` });
+        }
+
+        pendingByEmail.username = normUsername;
+        pendingByEmail.passwordHash = passwordHash;
+        pendingByEmail.otpHash = otpHash;
+        pendingByEmail.otpExpires = otpExpires;
+        pendingByEmail.attempts = 0;
+        pendingByEmail.resendCount = (pendingByEmail.resendCount || 0) + 1;
+        pendingByEmail.lastResendAt = new Date();
+        pendingByEmail.expiresAt = expiresAt;
+        await pendingByEmail.save();
+      } else {
+        await PendingUserModel.create({
+          email: normEmail,
+          username: normUsername,
+          passwordHash,
+          otpHash,
+          otpExpires,
+          attempts: 0,
+          resendCount: 0,
+          lastResendAt: new Date(),
+          expiresAt
+        });
+      }
+
+      await mailService.sendOtp(normEmail, otp);
+
+      const response = {
+        message: "Signup started. Check your email for the OTP.",
+        expiresInMinutes: cfg.otpExpMinutes,
+        emailDisabled: cfg.disableEmail,
+        user: { email: normEmail, username: normUsername }
+      };
+      if (cfg.nodeEnv === "development") {
+        response.devOtp = otp;
+      }
+
+      return res.status(200).json(response);
+    } catch (err) {
+      return next(err);
+    }
+  }
+
+  // POST /api/auth/verify-signup
+  async function verifySignup(req, res, next) {
     try {
-      await sendOtp(normEmail, otp);
-      console.log("[AUTH] sendOtp completed for signup");
-    } catch (mailErr) {
-      console.error("Signup email send failed:", mailErr.message);
-    }
+      const cfg = getConfig();
+      const { email, otp } = req.body || {};
 
-    const response = {
-      message: "Signup started. Check your email for the OTP.",
-      expiresInMinutes: SIGNUP_OTP_EXP_MINUTES,
-      emailDisabled: DISABLE_EMAIL === "1",
-      user: { id: user._id, email: user.email, username: user.username }
-    };
-    if (NODE_ENV === "development") response.devOtp = otp;
+      const normEmail = normalizeEmail(email);
+      if (!normEmail || !isValidEmail(normEmail)) {
+        return res.status(400).json({ error: "A valid email address is required" });
+      }
+      if (!isValidOtp(otp, cfg.otpLength)) {
+        return res.status(400).json({ error: "A valid 6-digit OTP is required" });
+      }
 
-    return res.status(200).json(response);
-  } catch (err) {
-    if (err?.code === 11000) {
-      const field = Object.keys(err.keyPattern || {})[0] || "field";
-      return res.status(400).json({ error: `${field} already in use` });
-    }
-    console.error("Signup error:", err);
-    return res.status(500).json({ error: "Server error (signup)" });
-  }
-}
+      // Prevent account takeover if the email is already verified
+      const existingUser = await UserModel.findOne({ email: normEmail });
+      if (existingUser) {
+        return res.status(409).json({ error: "Account is already verified. Please log in." });
+      }
 
-// POST /api/auth/verify-signup
-// Body: { email, otp }
-async function verifySignup(req, res) {
-  dbg("Verify-signup body:", req.body);
-  try {
-    const { email, otp } = req.body || {};
-    if (!email || !otp) {
-      return res.status(400).json({ error: "email and otp are required" });
-    }
+      const pending = await PendingUserModel.findOne({ email: normEmail });
+      if (!pending || !pending.otpHash || !pending.otpExpires) {
+        return res.status(400).json({ error: "No pending signup OTP for this email" });
+      }
 
-    const normEmail = normalizeEmail(email);
-    const user = await User.findOne({ email: normEmail })
-      .select("+signupOtp +signupOtpExpires");
+      if (new Date(pending.otpExpires) < new Date()) {
+        return res.status(400).json({ error: "Expired OTP" });
+      }
 
-    if (!user) return res.status(400).json({ error: "Invalid request" });
+      if ((pending.attempts || 0) >= cfg.otpMaxAttempts) {
+        return res.status(429).json({ error: "Too many invalid OTP attempts. Request a new OTP." });
+      }
 
-    if (user.emailVerified) {
-      const token = signAccessToken(user);
-      return res.json({
-        message: "Already verified",
-        token,
-        user: { id: user._id, email: user.email, username: user.username, role: user.role }
+      const isMatch = otpUtils.verifyOtpHash(otp, pending.otpHash, cfg.jwtSecret);
+      if (!isMatch) {
+        pending.attempts = (pending.attempts || 0) + 1;
+        if (pending.attempts >= cfg.otpMaxAttempts) {
+          pending.otpHash = null;
+          pending.otpExpires = null;
+          await pending.save();
+          return res.status(429).json({ error: "Too many invalid OTP attempts. Request a new OTP." });
+        }
+        await pending.save();
+        return res.status(400).json({ error: "Invalid OTP" });
+      }
+
+      const user = await UserModel.create({
+        email: pending.email,
+        username: pending.username,
+        password: pending.passwordHash,
+        emailVerified: true,
+        role: "user",
+        lastLoginAt: new Date()
       });
-    }
 
-    if (!user.signupOtp || !user.signupOtpExpires) {
-      return res.status(400).json({ error: "No OTP pending for this email" });
-    }
-    if (String(user.signupOtp) !== String(otp)) {
-      return res.status(400).json({ error: "Invalid OTP" });
-    }
-    if (user.signupOtpExpires < new Date()) {
-      return res.status(400).json({ error: "Expired OTP" });
-    }
+      await PendingUserModel.deleteOne({ _id: pending._id });
 
-    user.emailVerified = true;
-    user.signupOtp = undefined;
-    user.signupOtpExpires = undefined;
-    user.signupResendCount = 0;
-    user.signupLastResendAt = null;
-    await user.save();
+      const accessToken = tokens.signAccessToken(user);
+      const refreshToken = await createRefreshSessionRecord(RefreshSessionModel, user, req, cfg);
 
-    const token = signAccessToken(user);
-    return res.json({
-      message: "Signup completed",
-      token,
-      user: { id: user._id, email: user.email, username: user.username, role: user.role }
-    });
-  } catch (err) {
-    console.error("Verify-signup error:", err);
-    return res.status(500).json({ error: "Server error (verify-signup)" });
+      return res.status(200).json({
+        message: "Signup completed",
+        token: accessToken,
+        accessToken,
+        refreshToken,
+        user: formatPublicUser(user)
+      });
+    } catch (err) {
+      return next(err);
+    }
   }
-}
 
-// POST /api/auth/resend-signup-otp
-// Body: { email }
-async function resendSignupOtp(req, res) {
-  dbg("Resend-signup-otp body:", req.body);
-  try {
-    const { email } = req.body || {};
-    if (!email) return res.status(400).json({ error: "Email required" });
+  // POST /api/auth/resend-signup-otp
+  async function resendSignupOtp(req, res, next) {
+    try {
+      const cfg = getConfig();
+      const { email } = req.body || {};
 
-    const normEmail = normalizeEmail(email);
-    const user = await User.findOne({ email: normEmail })
-      .select("+signupResendCount +signupLastResendAt +signupOtp +signupOtpExpires");
+      const normEmail = normalizeEmail(email);
+      if (!normEmail || !isValidEmail(normEmail)) {
+        return res.status(400).json({ error: "A valid email address is required" });
+      }
 
-    if (!user || user.emailVerified) {
-      return res.status(400).json({ error: "No pending signup for this email" });
-    }
+      const pending = await PendingUserModel.findOne({ email: normEmail });
+      if (!pending) {
+        return res.status(400).json({ error: "No pending signup for this email" });
+      }
 
-    // Rate limiting
-    if ((user.signupResendCount || 0) >= SIGNUP_RESEND_LIMIT) {
-      return res.status(429).json({ error: "Resend limit reached" });
-    }
-    const now = Date.now();
-    if (user.signupLastResendAt && now - user.signupLastResendAt.getTime() < SIGNUP_RESEND_INTERVAL_SECONDS * 1000) {
-      const wait = Math.ceil(
-        (SIGNUP_RESEND_INTERVAL_SECONDS * 1000 - (now - user.signupLastResendAt.getTime())) / 1000
+      if ((pending.resendCount || 0) >= cfg.resendLimit) {
+        return res.status(429).json({ error: "Resend limit reached" });
+      }
+
+      const waitSeconds = getCooldownRemainingSeconds(
+        pending.lastResendAt,
+        cfg.resendIntervalSeconds
       );
-      return res.status(429).json({ error: `Please wait ${wait}s before resending` });
+      if (waitSeconds > 0) {
+        return res.status(429).json({ error: `Please wait ${waitSeconds}s before resending` });
+      }
+
+      const otp = otpUtils.generateOtp(cfg.otpLength);
+      pending.otpHash = otpUtils.hashOtp(otp, cfg.jwtSecret);
+      pending.otpExpires = new Date(Date.now() + cfg.otpExpMinutes * 60 * 1000);
+      pending.attempts = 0;
+      pending.resendCount = (pending.resendCount || 0) + 1;
+      pending.lastResendAt = new Date();
+      await pending.save();
+
+      await mailService.sendOtp(normEmail, otp);
+
+      const response = {
+        message: "OTP re-sent",
+        remainingResends: Math.max(0, cfg.resendLimit - pending.resendCount),
+        expiresInMinutes: cfg.otpExpMinutes,
+        emailDisabled: cfg.disableEmail
+      };
+      if (cfg.nodeEnv === "development") {
+        response.devOtp = otp;
+      }
+
+      return res.status(200).json(response);
+    } catch (err) {
+      return next(err);
     }
+  }
 
-    // New OTP
-    const otp = generateOtp();
-    user.signupOtp = otp;
-    user.signupOtpExpires = new Date(Date.now() + SIGNUP_OTP_EXP_MINUTES * 60 * 1000);
-    user.signupResendCount = (user.signupResendCount || 0) + 1;
-    user.signupLastResendAt = new Date();
-    await user.save();
-
-    // SEND OTP
-    console.log(`[AUTH] Resending signup OTP to ${normEmail} (DISABLE_EMAIL=${DISABLE_EMAIL || "undefined"}, NODE_ENV=${NODE_ENV || "undefined"})`);
+  // POST /api/auth/login
+  async function login(req, res, next) {
     try {
-      await sendOtp(normEmail, otp);
-      console.log("[AUTH] sendOtp completed for resend-signup-otp");
-    } catch (mailErr) {
-      console.error("Resend signup email failed:", mailErr.message);
+      const cfg = getConfig();
+      const { username, identifier, password } = req.body || {};
+      const loginId = isNonEmptyString(identifier) ? identifier : username;
+
+      if (!isNonEmptyString(loginId) || typeof password !== "string" || password.length === 0) {
+        return res.status(400).json({ error: "username/identifier and password are required" });
+      }
+
+      const trimmedId = loginId.trim();
+      const user = await UserModel.findOne({
+        $or: [{ username: trimmedId }, { email: trimmedId.toLowerCase() }]
+      }).select("+password");
+
+      const hashToCheck = user?.password || DUMMY_BCRYPT_HASH;
+      const passwordOk = await bcrypt.compare(password, hashToCheck);
+
+      if (!user || !passwordOk) {
+        return res.status(401).json({ error: "Invalid credentials" });
+      }
+
+      if (!user.emailVerified) {
+        return res.status(401).json({ error: "Invalid credentials" });
+      }
+
+      user.lastLoginAt = new Date();
+      await user.save();
+
+      const accessToken = tokens.signAccessToken(user);
+      const refreshToken = await createRefreshSessionRecord(RefreshSessionModel, user, req, cfg);
+
+      return res.status(200).json({
+        message: "Login successful",
+        token: accessToken,
+        accessToken,
+        refreshToken,
+        user: formatPublicUser(user)
+      });
+    } catch (err) {
+      return next(err);
     }
-
-    const response = {
-      message: "OTP re-sent",
-      remainingResends: Math.max(0, SIGNUP_RESEND_LIMIT - (user.signupResendCount || 0)),
-      expiresInMinutes: SIGNUP_OTP_EXP_MINUTES,
-      emailDisabled: DISABLE_EMAIL === "1"
-    };
-    if (NODE_ENV === "development") response.devOtp = otp;
-
-    return res.json(response);
-  } catch (err) {
-    console.error("Resend-signup-otp error:", err);
-    return res.status(500).json({ error: "Server error (resend-signup-otp)" });
   }
+
+  // POST /api/auth/refresh
+  async function refresh(req, res, next) {
+    try {
+      const cfg = getConfig();
+      const { refreshToken } = req.body || {};
+      if (!isNonEmptyString(refreshToken)) {
+        return res.status(400).json({ error: "refreshToken is required" });
+      }
+
+      const tokenHash = otpUtils.hashOpaqueToken(refreshToken.trim());
+      const session = await RefreshSessionModel.findOne({ tokenHash });
+
+      if (!session || new Date(session.expiresAt) < new Date()) {
+        return res.status(401).json({ error: "Invalid or expired refresh token" });
+      }
+
+      // Reuse detection: if a rotated/revoked token is replayed, revoke the entire token family.
+      if (session.revokedAt) {
+        await RefreshSessionModel.updateMany(
+          { familyId: session.familyId, revokedAt: null },
+          { $set: { revokedAt: new Date() } }
+        );
+        return res.status(401).json({ error: "Refresh token reuse detected. Please log in again." });
+      }
+
+      const user = await UserModel.findById(session.userId);
+      if (!user) {
+        return res.status(401).json({ error: "User not found" });
+      }
+
+      const newRefreshToken = otpUtils.generateOpaqueToken();
+      const newTokenHash = otpUtils.hashOpaqueToken(newRefreshToken);
+      const now = new Date();
+
+      session.revokedAt = now;
+      session.replacedByHash = newTokenHash;
+      await session.save();
+
+      await RefreshSessionModel.create({
+        userId: user._id,
+        tokenHash: newTokenHash,
+        familyId: session.familyId,
+        userAgent: String(req.headers["user-agent"] || "").slice(0, 256),
+        ip: String(req.ip || req.socket?.remoteAddress || "").slice(0, 64),
+        expiresAt: new Date(Date.now() + cfg.refreshExpiresDays * 24 * 60 * 60 * 1000)
+      });
+
+      const accessToken = tokens.signAccessToken(user);
+      return res.status(200).json({
+        token: accessToken,
+        accessToken,
+        refreshToken: newRefreshToken
+      });
+    } catch (err) {
+      return next(err);
+    }
+  }
+
+  // POST /api/auth/logout
+  async function logout(req, res, next) {
+    try {
+      const { refreshToken, all } = req.body || {};
+
+      if (all === true) {
+        const bearer = extractBearerToken(req);
+        if (!bearer) {
+          return res.status(401).json({ error: "Authorization Bearer token is required for global logout" });
+        }
+        try {
+          const decoded = tokens.verifyAccessToken(bearer);
+          await RefreshSessionModel.updateMany(
+            { userId: decoded.sub, revokedAt: null },
+            { $set: { revokedAt: new Date() } }
+          );
+          return res.status(200).json({ message: "Logged out from all sessions" });
+        } catch {
+          return res.status(401).json({ error: "Token is invalid or expired" });
+        }
+      }
+
+      if (isNonEmptyString(refreshToken)) {
+        const tokenHash = otpUtils.hashOpaqueToken(refreshToken.trim());
+        await RefreshSessionModel.updateMany(
+          { tokenHash, revokedAt: null },
+          { $set: { revokedAt: new Date() } }
+        );
+      }
+
+      return res.status(200).json({ message: "Logged out" });
+    } catch (err) {
+      return next(err);
+    }
+  }
+
+  // GET /api/auth/me
+  async function me(req, res, next) {
+    try {
+      const user = await UserModel.findById(req.user.id);
+      if (!user) {
+        return res.status(404).json({ error: "User not found" });
+      }
+      return res.status(200).json({
+        user: {
+          ...formatPublicUser(user),
+          emailVerified: !!user.emailVerified,
+          lastLoginAt: user.lastLoginAt || null,
+          createdAt: user.createdAt || null
+        }
+      });
+    } catch (err) {
+      return next(err);
+    }
+  }
+
+  return {
+    signup,
+    verifySignup,
+    resendSignupOtp,
+    login,
+    refresh,
+    logout,
+    me
+  };
 }
 
-// POST /api/auth/login
-// Body: { username, password }
-async function login(req, res) {
-  dbg("Login body:", { ...req.body, password: req.body?.password ? "***" : undefined });
-  try {
-    const { username, password } = req.body || {};
-    if (!username || !password) {
-      return res.status(400).json({ error: "username and password are required" });
-    }
-
-    const rawUsername = String(username); // use as-is
-    // Because password has select:false in the model, explicitly include it here:
-    const user = await User.findOne({ username: rawUsername }).select("+password");
-    if (!user) return res.status(400).json({ error: "Invalid username or password" });
-
-    if (!user.emailVerified) {
-      return res.status(403).json({ error: "Email not verified. Complete signup with OTP." });
-    }
-
-    const ok = await bcrypt.compare(password, user.password);
-    if (!ok) return res.status(400).json({ error: "Invalid username or password" });
-
-    const token = signAccessToken(user);
-    return res.json({
-      message: "Login successful",
-      token,
-      user: { id: user._id, email: user.email, username: user.username, role: user.role }
-    });
-  } catch (err) {
-    console.error("Login error:", err);
-    return res.status(500).json({ error: "Server error (login)" });
-  }
-}
+const defaultController = createAuthController();
 
 module.exports = {
-  signup,
-  verifySignup,
-  resendSignupOtp,
-  login
+  ...defaultController,
+  createAuthController,
+  getCooldownRemainingSeconds,
+  createRefreshSessionRecord
 };

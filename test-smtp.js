@@ -1,36 +1,44 @@
 require("dotenv").config();
 const nodemailer = require("nodemailer");
+const { getSmtpConfig, verifyMailTransporter, canUseRealEmail } = require("./utils/mailer");
 
 (async () => {
-  const { SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS } = process.env;
-  console.log("Using SMTP vars:", {
-    SMTP_HOST, SMTP_PORT, SMTP_USER,
-    PASS_LEN: SMTP_PASS ? SMTP_PASS.length : 0
+  const can = canUseRealEmail();
+  const { transportOpts, meta } = getSmtpConfig();
+
+  console.log("SMTP configuration:", {
+    host: transportOpts.host,
+    port: transportOpts.port,
+    secure: transportOpts.secure,
+    user: transportOpts.auth?.user,
+    from: meta.from
   });
 
-  if (!SMTP_HOST || !SMTP_USER || !SMTP_PASS) {
-    console.log("Missing SMTP vars. Abort test.");
-    return;
+  if (!can.ok) {
+    console.error(`❌ Cannot run SMTP test: ${can.reason}`);
+    process.exit(1);
   }
 
-  const transporter = nodemailer.createTransport({
-    host: SMTP_HOST,
-    port: Number(SMTP_PORT) || 465,
-    secure: (Number(SMTP_PORT) || 465) === 465,
-    auth: { user: SMTP_USER, pass: SMTP_PASS }
-  });
+  const verified = await verifyMailTransporter();
+  if (!verified.ok) {
+    process.exit(1);
+  }
 
+  const transporter = nodemailer.createTransport(transportOpts);
   try {
-    await transporter.verify();
-    console.log("✅ SMTP verify success — sending test mail...");
     const info = await transporter.sendMail({
-      from: SMTP_USER,
-      to: SMTP_USER,
+      from: meta.from,
+      to: transportOpts.auth.user,
       subject: "SMTP Test",
       text: "If you see this, SMTP credentials work."
     });
-    console.log("MessageID:", info.messageId);
-  } catch (e) {
-    console.error("❌ SMTP test failed:", e.message);
+    console.log("✅ Test email sent. MessageID:", info.messageId);
+  } catch (err) {
+    console.error("❌ SMTP send failed:", err.message);
+    process.exit(1);
+  } finally {
+    if (typeof transporter.close === "function") {
+      transporter.close();
+    }
   }
 })();

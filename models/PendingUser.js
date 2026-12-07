@@ -2,17 +2,23 @@ const mongoose = require("mongoose");
 
 const pendingUserSchema = new mongoose.Schema(
   {
-    email: { type: String, required: true, unique: true, index: true },
+    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+    username: { type: String, required: true, unique: true, trim: true },
     passwordHash: { type: String, required: true },
-    otp: { type: String, required: true },
-    otpExpires: { type: Date, required: true },
+    otpHash: { type: String, default: null },
+    otpExpires: { type: Date, default: null },
+    attempts: { type: Number, default: 0 },
     resendCount: { type: Number, default: 0 },
-    lastResendAt: { type: Date, default: null }
+    lastResendAt: { type: Date, default: null },
+    expiresAt: {
+      type: Date,
+      default: () => new Date(Date.now() + 24 * 60 * 60 * 1000)
+    }
   },
   { timestamps: true }
 );
 
-// Optional: TTL for cleanup later
-// pendingUserSchema.index({ otpExpires: 1 }, { expireAfterSeconds: 3600 });
+pendingUserSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
-module.exports = mongoose.model("PendingUser", pendingUserSchema);
+module.exports =
+  mongoose.models.PendingUser || mongoose.model("PendingUser", pendingUserSchema);

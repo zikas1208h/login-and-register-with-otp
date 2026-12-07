@@ -1,224 +1,294 @@
-const bcrypt = require("bcryptjs");
 const User = require("../models/User");
-const { sendOtp } = require("../utils/mailer");
-const { signAccessToken } = require("../utils/token");
-
+const PasswordReset = require("../models/PasswordReset");
+const RefreshSession = require("../models/RefreshSession");
+const mailer = require("../utils/mailer");
+const tokenUtils = require("../utils/token");
+const otpUtils = require("../utils/otp");
+const { getConfig } = require("../config/env");
 const {
-  NODE_ENV,
-  DISABLE_EMAIL,
-  DEBUG_RESET // set to "1" to log debug for reset flow
-} = process.env;
+  normalizeEmail,
+  isValidEmail,
+  validatePassword,
+  isValidOtp
+} = require("../utils/validation");
+const {
+  getCooldownRemainingSeconds,
+  createRefreshSessionRecord
+} = require("./authController");
 
-// Settings
-const RESET_OTP_LENGTH = 6;
-const RESET_OTP_EXP_MINUTES = 10;
-const RESET_RESEND_LIMIT = 5;
-const RESET_RESEND_INTERVAL_SECONDS = 60;
+function createPasswordResetController(deps = {}) {
+  const UserModel = deps.User || User;
+  const PasswordResetModel = deps.PasswordReset || PasswordReset;
+  const RefreshSessionModel = deps.RefreshSession || RefreshSession;
+  const mailService = deps.mailer || mailer;
+  const tokens = deps.tokenUtils || tokenUtils;
 
-function dbg(...args) {
-  if (DEBUG_RESET === "1") console.log("[RESET DEBUG]", ...args);
-}
+  // POST /api/auth/forgot-password
+  async function forgotPassword(req, res, next) {
+    try {
+      const cfg = getConfig();
+      const { email } = req.body || {};
+      const normEmail = normalizeEmail(email);
+      if (!normEmail || !isValidEmail(normEmail)) {
+        return res.status(400).json({ error: "A valid email address is required" });
+      }
 
-function generateOtp() {
-  const min = Math.pow(10, RESET_OTP_LENGTH - 1);
-  const max = Math.pow(10, RESET_OTP_LENGTH) - 1;
-  return Math.floor(min + Math.random() * (max - min + 1)).toString();
-}
+      const publicResponse = {
+        message: "If an account exists, an OTP has been sent to the email.",
+        expiresInMinutes: cfg.otpExpMinutes,
+        emailDisabled: cfg.disableEmail
+      };
 
-function normalizeEmail(e) {
-  return String(e || "").toLowerCase().trim();
-}
+      const user = await UserModel.findOne({ email: normEmail });
+      if (!user || !user.emailVerified) {
+        return res.status(200).json(publicResponse);
+      }
 
-// POST /api/auth/forgot-password
-// Body: { email }
-async function forgotPassword(req, res) {
-  dbg("Forgot-password body:", req.body);
-  try {
-    const { email } = req.body || {};
-    if (!email) return res.status(400).json({ error: "email is required" });
+      const existingReset = await PasswordResetModel.findOne({ email: normEmail });
+      if (existingReset) {
+        if ((existingReset.resendCount || 0) >= cfg.resendLimit) {
+          return res.status(429).json({ error: "Resend limit reached" });
+        }
+        const waitSeconds = getCooldownRemainingSeconds(
+          existingReset.lastResendAt || existingReset.createdAt,
+          cfg.resendIntervalSeconds
+        );
+        if (waitSeconds > 0) {
+          return res.status(429).json({ error: `Please wait ${waitSeconds}s before resending` });
+        }
+      }
 
-    const normEmail = normalizeEmail(email);
-    const user = await User.findOne({ email: normEmail });
+      const otp = otpUtils.generateOtp(cfg.otpLength);
+      const otpHash = otpUtils.hashOtp(otp, cfg.jwtSecret);
+      const otpExpires = new Date(Date.now() + cfg.otpExpMinutes * 60 * 1000);
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
 
-    // Always respond 200 to avoid user enumeration
-    const publicResponse = {
-      message: "If an account exists, an OTP has been sent to the email.",
-      expiresInMinutes: RESET_OTP_EXP_MINUTES,
-      emailDisabled: DISABLE_EMAIL === "1"
-    };
+      if (existingReset) {
+        existingReset.userId = user._id;
+        existingReset.otpHash = otpHash;
+        existingReset.otpExpires = otpExpires;
+        existingReset.attempts = 0;
+        existingReset.resendCount = (existingReset.resendCount || 0) + 1;
+        existingReset.lastResendAt = new Date();
+        existingReset.expiresAt = expiresAt;
+        await existingReset.save();
+      } else {
+        await PasswordResetModel.create({
+          userId: user._id,
+          email: normEmail,
+          otpHash,
+          otpExpires,
+          attempts: 0,
+          resendCount: 0,
+          lastResendAt: new Date(),
+          expiresAt
+        });
+      }
 
-    if (!user) {
+      await mailService.sendOtp(normEmail, otp);
+
+      if (cfg.nodeEnv === "development") {
+        return res.status(200).json({ ...publicResponse, devOtp: otp });
+      }
       return res.status(200).json(publicResponse);
+    } catch (err) {
+      return next(err);
     }
+  }
 
-    const otp = generateOtp();
-    const otpHash = await bcrypt.hash(otp, 10);
-
-    user.resetOtpHash = otpHash;
-    user.resetOtpExpires = new Date(Date.now() + RESET_OTP_EXP_MINUTES * 60 * 1000);
-    user.resetResendCount = 0;
-    user.resetLastResendAt = null;
-    await user.save();
-
-    console.log(`[RESET] Sending reset OTP to ${normEmail} (DISABLE_EMAIL=${DISABLE_EMAIL || "undefined"}, NODE_ENV=${NODE_ENV || "undefined"})`);
+  // POST /api/auth/verify-reset-otp
+  async function verifyResetOtp(req, res, next) {
     try {
-      await sendOtp(normEmail, otp);
-      console.log("[RESET] sendOtp completed for forgot-password");
-    } catch (mailErr) {
-      console.error("Reset email send failed:", mailErr.message);
-    }
+      const cfg = getConfig();
+      const { email, otp } = req.body || {};
 
-    if (NODE_ENV === "development") {
-      return res.status(200).json({ ...publicResponse, devOtp: otp });
+      const normEmail = normalizeEmail(email);
+      if (!normEmail || !isValidEmail(normEmail)) {
+        return res.status(400).json({ error: "A valid email address is required" });
+      }
+      if (!isValidOtp(otp, cfg.otpLength)) {
+        return res.status(400).json({ error: "A valid 6-digit OTP is required" });
+      }
+
+      const resetDoc = await PasswordResetModel.findOne({ email: normEmail });
+      if (!resetDoc || !resetDoc.otpHash || !resetDoc.otpExpires) {
+        return res.status(400).json({ error: "Invalid or expired OTP" });
+      }
+      if (new Date(resetDoc.otpExpires) < new Date()) {
+        return res.status(400).json({ error: "Invalid or expired OTP" });
+      }
+      if ((resetDoc.attempts || 0) >= cfg.otpMaxAttempts) {
+        return res.status(429).json({ error: "Too many invalid OTP attempts. Request a new OTP." });
+      }
+
+      const ok = otpUtils.verifyOtpHash(otp, resetDoc.otpHash, cfg.jwtSecret);
+      if (!ok) {
+        resetDoc.attempts = (resetDoc.attempts || 0) + 1;
+        if (resetDoc.attempts >= cfg.otpMaxAttempts) {
+          resetDoc.otpHash = null;
+          resetDoc.otpExpires = null;
+          await resetDoc.save();
+          return res.status(429).json({ error: "Too many invalid OTP attempts. Request a new OTP." });
+        }
+        await resetDoc.save();
+        return res.status(400).json({ error: "Invalid or expired OTP" });
+      }
+
+      return res.status(200).json({ message: "OTP valid" });
+    } catch (err) {
+      return next(err);
     }
-    return res.status(200).json(publicResponse);
-  } catch (err) {
-    console.error("Forgot-password error:", err);
-    return res.status(500).json({ error: "Server error (forgot-password)" });
   }
-}
 
-// POST /api/auth/verify-reset-otp
-// Body: { email, otp }
-async function verifyResetOtp(req, res) {
-  dbg("Verify-reset-otp body:", req.body);
-  try {
-    const { email, otp } = req.body || {};
-    if (!email || !otp) {
-      return res.status(400).json({ error: "email and otp are required" });
-    }
+  // POST /api/auth/resend-reset-otp
+  async function resendResetOtp(req, res, next) {
+    try {
+      const cfg = getConfig();
+      const { email } = req.body || {};
+      const normEmail = normalizeEmail(email);
+      if (!normEmail || !isValidEmail(normEmail)) {
+        return res.status(400).json({ error: "A valid email address is required" });
+      }
 
-    const normEmail = normalizeEmail(email);
-    const user = await User.findOne({ email: normEmail }).select("+resetOtpHash +resetOtpExpires");
-    if (!user || !user.resetOtpHash || !user.resetOtpExpires) {
-      return res.status(400).json({ error: "Invalid or expired OTP" });
-    }
-    if (user.resetOtpExpires < new Date()) {
-      return res.status(400).json({ error: "Invalid or expired OTP" });
-    }
+      const publicResponse = {
+        message: "If an account exists, a new OTP has been sent.",
+        expiresInMinutes: cfg.otpExpMinutes,
+        emailDisabled: cfg.disableEmail
+      };
 
-    const ok = await bcrypt.compare(String(otp), user.resetOtpHash);
-    if (!ok) return res.status(400).json({ error: "Invalid or expired OTP" });
+      const resetDoc = await PasswordResetModel.findOne({ email: normEmail });
+      if (!resetDoc) {
+        return res.status(200).json(publicResponse);
+      }
 
-    return res.json({ message: "OTP valid" });
-  } catch (err) {
-    console.error("Verify-reset-otp error:", err);
-    return res.status(500).json({ error: "Server error (verify-reset-otp)" });
-  }
-}
+      if ((resetDoc.resendCount || 0) >= cfg.resendLimit) {
+        return res.status(429).json({ error: "Resend limit reached" });
+      }
 
-// POST /api/auth/resend-reset-otp
-// Body: { email }
-async function resendResetOtp(req, res) {
-  dbg("Resend-reset-otp body:", req.body);
-  try {
-    const { email } = req.body || {};
-    if (!email) return res.status(400).json({ error: "email is required" });
-
-    const normEmail = normalizeEmail(email);
-    const user = await User.findOne({ email: normEmail });
-    // Avoid enumeration: always 200
-    const publicResponse = {
-      message: "If an account exists, a new OTP has been sent.",
-      expiresInMinutes: RESET_OTP_EXP_MINUTES,
-      emailDisabled: DISABLE_EMAIL === "1"
-    };
-    if (!user) return res.status(200).json(publicResponse);
-
-    // Rate limiting
-    if ((user.resetResendCount || 0) >= RESET_RESEND_LIMIT) {
-      return res.status(429).json({ error: "Resend limit reached" });
-    }
-    const now = Date.now();
-    if (user.resetLastResendAt && now - user.resetLastResendAt.getTime() < RESET_RESEND_INTERVAL_SECONDS * 1000) {
-      const wait = Math.ceil(
-        (RESET_RESEND_INTERVAL_SECONDS * 1000 - (now - user.resetLastResendAt.getTime())) / 1000
+      const waitSeconds = getCooldownRemainingSeconds(
+        resetDoc.lastResendAt,
+        cfg.resendIntervalSeconds
       );
-      return res.status(429).json({ error: `Please wait ${wait}s before resending` });
+      if (waitSeconds > 0) {
+        return res.status(429).json({ error: `Please wait ${waitSeconds}s before resending` });
+      }
+
+      const otp = otpUtils.generateOtp(cfg.otpLength);
+      resetDoc.otpHash = otpUtils.hashOtp(otp, cfg.jwtSecret);
+      resetDoc.otpExpires = new Date(Date.now() + cfg.otpExpMinutes * 60 * 1000);
+      resetDoc.attempts = 0;
+      resetDoc.resendCount = (resetDoc.resendCount || 0) + 1;
+      resetDoc.lastResendAt = new Date();
+      await resetDoc.save();
+
+      await mailService.sendOtp(normEmail, otp);
+
+      const response = {
+        message: "OTP re-sent",
+        remainingResends: Math.max(0, cfg.resendLimit - resetDoc.resendCount),
+        expiresInMinutes: cfg.otpExpMinutes,
+        emailDisabled: cfg.disableEmail
+      };
+      if (cfg.nodeEnv === "development") {
+        response.devOtp = otp;
+      }
+
+      return res.status(200).json(response);
+    } catch (err) {
+      return next(err);
     }
+  }
 
-    const otp = generateOtp();
-    const otpHash = await bcrypt.hash(otp, 10);
-
-    user.resetOtpHash = otpHash;
-    user.resetOtpExpires = new Date(Date.now() + RESET_OTP_EXP_MINUTES * 60 * 1000);
-    user.resetResendCount = (user.resetResendCount || 0) + 1;
-    user.resetLastResendAt = new Date();
-    await user.save();
-
-    console.log(`[RESET] Resending reset OTP to ${normEmail} (DISABLE_EMAIL=${DISABLE_EMAIL || "undefined"}, NODE_ENV=${NODE_ENV || "undefined"})`);
+  // POST /api/auth/reset-password
+  async function resetPassword(req, res, next) {
     try {
-      await sendOtp(normEmail, otp);
-      console.log("[RESET] sendOtp completed for resend-reset-otp");
-    } catch (mailErr) {
-      console.error("Resend reset email failed:", mailErr.message);
+      const cfg = getConfig();
+      const { email, otp, newPassword } = req.body || {};
+
+      const normEmail = normalizeEmail(email);
+      if (!normEmail || !isValidEmail(normEmail)) {
+        return res.status(400).json({ error: "A valid email address is required" });
+      }
+      if (!isValidOtp(otp, cfg.otpLength)) {
+        return res.status(400).json({ error: "A valid 6-digit OTP is required" });
+      }
+      const passCheck = validatePassword(newPassword);
+      if (!passCheck.ok) {
+        return res.status(400).json({ error: passCheck.error });
+      }
+
+      const resetDoc = await PasswordResetModel.findOne({ email: normEmail });
+      if (!resetDoc || !resetDoc.otpHash || !resetDoc.otpExpires) {
+        return res.status(400).json({ error: "Invalid or expired OTP" });
+      }
+      if (new Date(resetDoc.otpExpires) < new Date()) {
+        return res.status(400).json({ error: "Invalid or expired OTP" });
+      }
+      if ((resetDoc.attempts || 0) >= cfg.otpMaxAttempts) {
+        return res.status(429).json({ error: "Too many invalid OTP attempts. Request a new OTP." });
+      }
+
+      const ok = otpUtils.verifyOtpHash(otp, resetDoc.otpHash, cfg.jwtSecret);
+      if (!ok) {
+        resetDoc.attempts = (resetDoc.attempts || 0) + 1;
+        if (resetDoc.attempts >= cfg.otpMaxAttempts) {
+          resetDoc.otpHash = null;
+          resetDoc.otpExpires = null;
+          await resetDoc.save();
+          return res.status(429).json({ error: "Too many invalid OTP attempts. Request a new OTP." });
+        }
+        await resetDoc.save();
+        return res.status(400).json({ error: "Invalid or expired OTP" });
+      }
+
+      const user = await UserModel.findById(resetDoc.userId);
+      if (!user) {
+        return res.status(400).json({ error: "Invalid or expired OTP" });
+      }
+
+      user.password = newPassword;
+      user.lastLoginAt = new Date();
+      await user.save();
+
+      await PasswordResetModel.deleteOne({ _id: resetDoc._id });
+
+      // Revoke all active refresh sessions so stolen tokens cannot survive a password reset.
+      await RefreshSessionModel.updateMany(
+        { userId: user._id, revokedAt: null },
+        { $set: { revokedAt: new Date() } }
+      );
+
+      const accessToken = tokens.signAccessToken(user);
+      const refreshToken = await createRefreshSessionRecord(RefreshSessionModel, user, req, cfg);
+
+      return res.status(200).json({
+        message: "Password reset successful",
+        token: accessToken,
+        accessToken,
+        refreshToken,
+        user: {
+          id: user._id?.toString?.() || String(user._id),
+          email: user.email,
+          username: user.username,
+          role: user.role || "user"
+        }
+      });
+    } catch (err) {
+      return next(err);
     }
-
-    const response = {
-      message: "OTP re-sent",
-      remainingResends: Math.max(0, RESET_RESEND_LIMIT - (user.resetResendCount || 0)),
-      expiresInMinutes: RESET_OTP_EXP_MINUTES,
-      emailDisabled: DISABLE_EMAIL === "1"
-    };
-    if (NODE_ENV === "development") response.devOtp = otp;
-
-    return res.status(200).json(response);
-  } catch (err) {
-    console.error("Resend-reset-otp error:", err);
-    return res.status(500).json({ error: "Server error (resend-reset-otp)" });
   }
+
+  return {
+    forgotPassword,
+    verifyResetOtp,
+    resendResetOtp,
+    resetPassword
+  };
 }
 
-// POST /api/auth/reset-password
-// Body: { email, otp, newPassword }
-async function resetPassword(req, res) {
-  dbg("Reset-password body:", { ...req.body, otp: req.body?.otp ? "***" : undefined, newPassword: req.body?.newPassword ? "***" : undefined });
-  try {
-    const { email, otp, newPassword } = req.body || {};
-    if (!email || !otp || !newPassword) {
-      return res.status(400).json({ error: "email, otp and newPassword are required" });
-    }
-
-    if (String(newPassword).length < 8) {
-      return res.status(400).json({ error: "Password must be at least 8 characters" });
-    }
-
-    const normEmail = normalizeEmail(email);
-    const user = await User.findOne({ email: normEmail }).select("+resetOtpHash +resetOtpExpires");
-    if (!user || !user.resetOtpHash || !user.resetOtpExpires) {
-      return res.status(400).json({ error: "Invalid or expired OTP" });
-    }
-    if (user.resetOtpExpires < new Date()) {
-      return res.status(400).json({ error: "Invalid or expired OTP" });
-    }
-
-    const ok = await bcrypt.compare(String(otp), user.resetOtpHash);
-    if (!ok) return res.status(400).json({ error: "Invalid or expired OTP" });
-
-    // Set new password (pre-save hook will hash it)
-    user.password = newPassword;
-    // Clear reset OTP state
-    user.resetOtpHash = undefined;
-    user.resetOtpExpires = undefined;
-    user.resetResendCount = 0;
-    user.resetLastResendAt = null;
-    await user.save();
-
-    const token = signAccessToken(user);
-    return res.json({
-      message: "Password reset successful",
-      token,
-      user: { id: user._id, email: user.email, username: user.username, role: user.role }
-    });
-  } catch (err) {
-    console.error("Reset-password error:", err);
-    return res.status(500).json({ error: "Server error (reset-password)" });
-  }
-}
+const defaultResetController = createPasswordResetController();
 
 module.exports = {
-  forgotPassword,
-  verifyResetOtp,
-  resendResetOtp,
-  resetPassword
+  ...defaultResetController,
+  createPasswordResetController
 };

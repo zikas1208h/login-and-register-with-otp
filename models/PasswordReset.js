@@ -2,16 +2,22 @@ const mongoose = require("mongoose");
 
 const passwordResetSchema = new mongoose.Schema(
   {
-    email: { type: String, required: true, unique: true, index: true },
-    otp: { type: String, required: true },
-    otpExpires: { type: Date, required: true },
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+    otpHash: { type: String, default: null },
+    otpExpires: { type: Date, default: null },
+    attempts: { type: Number, default: 0 },
     resendCount: { type: Number, default: 0 },
-    lastResendAt: { type: Date, default: null }
+    lastResendAt: { type: Date, default: null },
+    expiresAt: {
+      type: Date,
+      default: () => new Date(Date.now() + 24 * 60 * 60 * 1000)
+    }
   },
   { timestamps: true }
 );
 
-// Optional TTL for cleanup if you want:
-// passwordResetSchema.index({ otpExpires: 1 }, { expireAfterSeconds: 3600 });
+passwordResetSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
-module.exports = mongoose.model("PasswordReset", passwordResetSchema);
+module.exports =
+  mongoose.models.PasswordReset || mongoose.model("PasswordReset", passwordResetSchema);

@@ -1,6 +1,4 @@
-// utils/mailer.js
-// Sends OTP via email when SMTP is configured; otherwise logs OTP to console.
-// Adds robust TLS options and a boot-time verify that respects env flags.
+const fs = require("node:fs");
 
 let nodemailerLoaded = false;
 let nodemailer;
@@ -11,7 +9,8 @@ try {
   nodemailerLoaded = false;
 }
 
-const fs = require("fs");
+let cachedTransporter = null;
+let cachedSignature = "";
 
 function parseBool(v, defaultVal = false) {
   if (v === undefined) return defaultVal;
@@ -40,15 +39,11 @@ function getSmtpConfig() {
   if (!SMTP_USER) missing.push("SMTP_USER");
   if (!SMTP_PASS) missing.push("SMTP_PASS");
 
-  // Determine secure flag: default secure=true for port 465 else false.
   const port = Number(SMTP_PORT || 587);
   const secureDefault = String(port) === "465";
   const secure = parseBool(SMTP_SECURE, secureDefault);
 
-  // TLS options
   const tls = {};
-
-  // Allow self-signed (DEV ONLY). Prefer using SMTP_CA_FILE/SMTP_CA_BASE64 instead.
   const allowSelfSigned =
     parseBool(SMTP_ALLOW_SELF_SIGNED, false) ||
     String(SMTP_TLS_REJECT_UNAUTHORIZED) === "0";
@@ -57,7 +52,6 @@ function getSmtpConfig() {
     tls.rejectUnauthorized = false;
   }
 
-  // Provide a CA if you have one (recommended over allowing self-signed)
   if (SMTP_CA_FILE) {
     try {
       tls.ca = fs.readFileSync(SMTP_CA_FILE);
@@ -73,11 +67,11 @@ function getSmtpConfig() {
   }
 
   const transportOpts = {
+    pool: true,
     host: SMTP_HOST,
     port,
     secure,
     auth: { user: SMTP_USER, pass: SMTP_PASS },
-    // If your SMTP doesn’t support STARTTLS and you’re on port 587, you may need ignoreTLS=true (DEV only)
     ignoreTLS: parseBool(SMTP_IGNORE_TLS, false),
     requireTLS: parseBool(SMTP_REQUIRE_TLS, false),
     tls
@@ -95,6 +89,30 @@ function getSmtpConfig() {
   return { transportOpts, missing, meta };
 }
 
+function getPooledTransporter(transportOpts) {
+  const sig = JSON.stringify({
+    host: transportOpts.host,
+    port: transportOpts.port,
+    secure: transportOpts.secure,
+    user: transportOpts.auth?.user,
+    ignoreTLS: transportOpts.ignoreTLS,
+    requireTLS: transportOpts.requireTLS,
+    rejectUnauthorized: transportOpts.tls?.rejectUnauthorized
+  });
+
+  if (cachedTransporter && cachedSignature === sig) {
+    return cachedTransporter;
+  }
+
+  if (cachedTransporter && typeof cachedTransporter.close === "function") {
+    cachedTransporter.close();
+  }
+
+  cachedTransporter = nodemailer.createTransport(transportOpts);
+  cachedSignature = sig;
+  return cachedTransporter;
+}
+
 function canUseRealEmail() {
   const { DISABLE_EMAIL } = process.env;
   const { missing } = getSmtpConfig();
@@ -106,55 +124,55 @@ function canUseRealEmail() {
   return { ok: true };
 }
 
-async function sendOtp(email, otp) {
-  const { NODE_ENV } = process.env;
-  const can = canUseRealEmail();
-
-  if (!can.ok) {
-    console.log(`[MAILER] OTP for ${email}: ${otp} [log-only: ${can.reason}, NODE_ENV=${NODE_ENV || "undefined"}]`);
+function logNonProdOtp(email, otp, reason) {
+  const nodeEnv = process.env.NODE_ENV || "development";
+  if (nodeEnv === "production") {
+    console.warn(`[MAILER] Email skipped/failed for ${email} (${reason}); OTP suppressed in production.`);
     return;
+  }
+  console.log(`[MAILER] OTP for ${email}: ${otp} [dev-fallback: ${reason}, NODE_ENV=${nodeEnv}]`);
+}
+
+async function sendOtp(email, otp) {
+  const can = canUseRealEmail();
+  if (!can.ok) {
+    logNonProdOtp(email, otp, can.reason);
+    return { delivered: false, reason: can.reason };
   }
 
   const { transportOpts, meta } = getSmtpConfig();
-  const transporter = nodemailer.createTransport(transportOpts);
+  const transporter = getPooledTransporter(transportOpts);
 
   try {
     await transporter.sendMail({
       from: meta.from,
       to: email,
-      subject: "Your OTP Code",
-      text: `Your OTP is: ${otp}`,
-      html: `<p>Your OTP is: <b>${otp}</b></p>`
+      subject: "Your Verification Code",
+      text: `Your one-time verification code is: ${otp}. It expires in 10 minutes.`,
+      html: `<p>Your one-time verification code is: <b>${otp}</b></p><p>It expires in 10 minutes.</p>`
     });
-    const tlsInfo = meta.hasCA
-      ? "with custom CA"
-      : meta.allowSelfSigned
-      ? "allowing self-signed"
-      : meta.secure
-      ? "secure TLS"
-      : transportOpts.ignoreTLS
-      ? "no TLS (ignoreTLS)"
-      : "STARTTLS";
-    console.log(`✅ [MAILER] Sent OTP email to ${email} via ${transportOpts.host}:${transportOpts.port} (${tlsInfo})`);
+    return { delivered: true };
   } catch (err) {
     console.error("❌ [MAILER] SMTP send failed:", err.message);
-    // Fall back to console so you still see the OTP during setup
-    console.log(`[MAILER] OTP for ${email}: ${otp} [log-only: SMTP send failed]`);
+    logNonProdOtp(email, otp, "SMTP send failed");
+    if ((process.env.NODE_ENV || "development") === "production") {
+      throw err;
+    }
+    return { delivered: false, reason: err.message };
   }
 }
 
-// Call this once during boot
 async function verifyMailTransporter() {
-  const { NODE_ENV, DISABLE_EMAIL } = process.env;
+  const nodeEnv = process.env.NODE_ENV || "development";
   const can = canUseRealEmail();
 
   if (!can.ok) {
-    console.warn(`[MAILER] Transporter not active [${can.reason}] (NODE_ENV=${NODE_ENV || "undefined"}, DISABLE_EMAIL=${DISABLE_EMAIL || "undefined"})`);
+    console.warn(`[MAILER] Transporter not active [${can.reason}] (NODE_ENV=${nodeEnv})`);
     return { ok: false, reason: can.reason };
   }
 
   const { transportOpts, meta } = getSmtpConfig();
-  const transporter = nodemailer.createTransport(transportOpts);
+  const transporter = getPooledTransporter(transportOpts);
 
   try {
     await transporter.verify();
@@ -162,17 +180,15 @@ async function verifyMailTransporter() {
     return { ok: true };
   } catch (err) {
     console.error("❌ Mail transporter verification failed:", err.message);
-
-    // Helpful hint if it looks like a self-signed/inspection proxy issue
     if (/self[- ]signed certificate|certificate chain/i.test(err.message)) {
       console.warn(
         meta.allowSelfSigned
-          ? "[MAILER] You enabled self-signed already; consider providing SMTP_CA_FILE or SMTP_CA_BASE64 instead for proper trust."
-          : "[MAILER] If this is a dev SMTP or a corporate MITM proxy, set SMTP_ALLOW_SELF_SIGNED=1 (DEV ONLY) or provide a trusted CA via SMTP_CA_FILE/SMTP_CA_BASE64."
+          ? "[MAILER] Self-signed TLS allowed; prefer SMTP_CA_FILE or SMTP_CA_BASE64."
+          : "[MAILER] Consider setting SMTP_CA_FILE/SMTP_CA_BASE64 or SMTP_ALLOW_SELF_SIGNED=1 in dev."
       );
     }
     return { ok: false, reason: err.message };
   }
 }
 
-module.exports = { sendOtp, verifyMailTransporter };
+module.exports = { sendOtp, verifyMailTransporter, getSmtpConfig, canUseRealEmail };

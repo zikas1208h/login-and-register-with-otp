@@ -1,14 +1,27 @@
 {
   "name": "otp-auth-mongo",
-  "version": "1.0.0",
-  "description": "OTP auth with MongoDB and Nodemailer",
+  "version": "2.0.0",
+  "description": "Hardened Node.js & MongoDB OTP authentication service with refresh token rotation, brute-force protection, and automated tests",
   "main": "server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test tests/*.test.js",
     "smtp:test": "node test-smtp.js"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": [
+    "nodejs",
+    "express",
+    "mongodb",
+    "authentication",
+    "otp",
+    "jwt",
+    "refresh-token"
+  ],
+  "author": "Mazen Hossam",
   "license": "ISC",
   "dependencies": {
     "bcryptjs": "^3.0.2",
